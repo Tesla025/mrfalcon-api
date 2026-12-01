@@ -5,7 +5,7 @@ app.use(cors());
 app.use(express.json());
 
 const API_KEY = process.env.DATAMART_API_KEY;
-const BASE = "https://api.datamartgh.shop/api";
+const BASE = "https://www.datamartgh.shop/api";
 
 app.get('/', (req,res)=>{ res.send('Mr Falcon API is running! - DataMart Connected'); });
 

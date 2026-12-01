@@ -1,28 +1,42 @@
 const express = require('express');
 const cors = require('cors');
 const app = express();
-
-app.use(cors()); // Allow your website to call it
+app.use(cors());
 app.use(express.json());
 
-app.get('/', (req,res)=>{ res.send('Mr Falcon API is running!'); });
+const API_KEY = process.env.DATAMART_API_KEY;
+const BASE = "https://api.datamartgh.shop/api";
 
-// Real order endpoint - your website will call this
-app.post('/buy-data', (req,res)=>{
-  const { network, size, phone, customer } = req.body;
-  console.log('NEW ORDER:', network, size, phone, customer);
+app.get('/', (req,res)=>{ res.send('Mr Falcon API is running! - DataMart Connected'); });
 
-  // For now, test mode - later we add real supplier here
-  res.json({ 
-    success: true, 
-    message: `Order received: ${network} ${size} for ${phone}`,
-    orderId: 'MF' + Math.floor(100000 + Math.random()*900000),
-    status: 'Pending'
-  });
+app.get('/balance', async (req,res)=>{
+  if(!API_KEY) return res.json({ error: "No API key in Render" });
+  try {
+    const r = await fetch(BASE + "/balance", {
+      headers: { "Authorization": "Bearer " + API_KEY, "Content-Type": "application/json" }
+    });
+    const txt = await r.text();
+    res.send(txt);
+  } catch(e){ res.json({ error: e.message }); }
 });
 
-app.get('/balance', (req,res)=>{
-  res.json({ balance: 0, message: 'Connect supplier API to see real balance' });
+app.post('/buy-data', async (req,res)=>{
+  const { network, size, phone } = req.body;
+  try {
+    const r = await fetch(BASE + "/buy", {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ network: network?.toLowerCase(), phone, size, plan: size })
+    });
+    res.send(await r.text());
+  } catch(e){ res.json({ success: false, error: e.message }); }
 });
 
-app.listen(10000, ()=>{ console.log('Running'); });
+app.get('/packages', async (req,res)=>{
+  try {
+    const r = await fetch(BASE + "/packages", { headers: { "Authorization": "Bearer " + API_KEY } });
+    res.send(await r.text());
+  } catch(e){ res.json({ error: e.message }); }
+});
+
+app.listen(10000, ()=>{ console.log('Running DataMart'); });

@@ -1,8 +1,7 @@
 const express = require('express');
 const cors = require('cors');
-const fs = require('fs');
-const path = require('path');
 const crypto = require('crypto');
+const { Pool } = require('pg');
 
 const app = express();
 
@@ -10,55 +9,107 @@ app.use(cors());
 app.use(express.json({ limit: '1mb' }));
 
 // ==================================
-// DATABASE STORAGE
+// POSTGRESQL CONNECTION
 // ==================================
 
-const DATA_DIR = process.env.DATA_DIR || __dirname;
-
-if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+if (!process.env.DATABASE_URL) {
+    throw new Error('DATABASE_URL is missing');
 }
 
-const DB_FILE = path.join(DATA_DIR, 'database.json');
+const pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: { rejectUnauthorized: false }
+});
 
-let database = {
-    users: {},
-    deposits: {}
-};
+// ==================================
+// DATABASE TABLES
+// ==================================
 
-try {
-    if (fs.existsSync(DB_FILE)) {
-        database = {
-            ...database,
-            ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))
-        };
-    } else {
-        // Import your existing users.json if available
-        const oldFile = path.join(__dirname, 'users.json');
+async function initializeDatabase() {
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS users (
+            username TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            pin_hash TEXT NOT NULL,
+            balance NUMERIC(12,2) DEFAULT 0,
+            orders JSONB DEFAULT '[]'::jsonb,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        )
+    `);
 
-        if (fs.existsSync(oldFile)) {
-            database.users = JSON.parse(
-                fs.readFileSync(oldFile, 'utf8')
-            );
-        }
-    }
-} catch (error) {
-    console.error('Database loading error:', error.message);
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS deposits (
+            id TEXT PRIMARY KEY,
+            customer TEXT NOT NULL REFERENCES users(username),
+            customer_name TEXT NOT NULL,
+            amount NUMERIC(12,2) NOT NULL,
+            txn TEXT NOT NULL,
+            status TEXT DEFAULT 'pending',
+            date TIMESTAMPTZ DEFAULT NOW(),
+            approved_at TIMESTAMPTZ,
+            rejected_at TIMESTAMPTZ
+        )
+    `);
+
+    await pool.query(`
+        CREATE UNIQUE INDEX IF NOT EXISTS unique_deposit_txn
+        ON deposits (LOWER(txn))
+    `);
+
+    console.log('PostgreSQL database initialized');
 }
 
-function saveDatabase() {
-    const tempFile = DB_FILE + '.tmp';
+// ==================================
+// HELPER FUNCTIONS
+// ==================================
 
-    fs.writeFileSync(
-        tempFile,
-        JSON.stringify(database, null, 2)
+function hashPin(pin, salt) {
+    return crypto.scryptSync(pin, salt, 64).toString('hex');
+}
+
+function verifyPin(pin, storedHash) {
+    const [salt, originalHash] = storedHash.split(':');
+
+    if (!salt || !originalHash) return false;
+
+    const calculated = Buffer.from(hashPin(pin, salt), 'hex');
+    const original = Buffer.from(originalHash, 'hex');
+
+    return calculated.length === original.length &&
+        crypto.timingSafeEqual(calculated, original);
+}
+
+function createPinHash(pin) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    return salt + ':' + hashPin(pin, salt);
+}
+
+function validAmount(amount) {
+    return Number.isFinite(Number(amount)) &&
+        Number(amount) > 0 &&
+        Number(amount) <= 1000000;
+}
+
+function formatUser(row) {
+    return {
+        name: row.name,
+        displayName: row.display_name,
+        balance: Number(row.balance),
+        orders: row.orders || []
+    };
+}
+
+async function findUser(customer) {
+    const key = String(customer || '').trim().toLowerCase();
+
+    const result = await pool.query(
+        'SELECT * FROM users WHERE username = $1',
+        [key]
     );
 
-    fs.renameSync(tempFile, DB_FILE);
+    return result.rows[0] || null;
 }
-
-const users = database.users;
-const deposits = database.deposits;
 
 // ==================================
 // ADMIN AUTHENTICATION
@@ -93,268 +144,423 @@ function requireAdmin(req, res, next) {
 }
 
 // ==================================
-// HELPER FUNCTIONS
-// ==================================
-
-function findUser(customer) {
-    return users[String(customer || '').trim().toLowerCase()];
-}
-
-function validAmount(amount) {
-    return Number.isFinite(Number(amount)) &&
-           Number(amount) > 0;
-}
-
-// ==================================
 // CUSTOMER AUTHENTICATION
 // ==================================
 
-app.post('/auth', (req, res) => {
-    const name = String(req.body.name || '').trim();
-    const key = name.toLowerCase();
-    const pin = String(req.body.pin || '').trim();
+app.post('/auth', async (req, res) => {
+    try {
+        const name = String(req.body.name || '').trim();
+        const pin = String(req.body.pin || '').trim();
+        const key = name.toLowerCase();
 
-    if (!name || !pin) {
-        return res.status(400).json({
+        if (!name || !pin) {
+            return res.status(400).json({
+                status: 'error',
+                message: 'Enter name and PIN'
+            });
+        }
+
+        if (pin.length < 4 || pin.length > 20) {
+            return res.status(400).json({
+                status: 'error',
+                message: 'PIN must contain between 4 and 20 characters'
+            });
+        }
+
+        let user = await findUser(key);
+
+        if (!user) {
+            const result = await pool.query(`
+                INSERT INTO users
+                (username, name, display_name, pin_hash, balance, orders)
+                VALUES ($1, $2, $2, $3, 0, '[]'::jsonb)
+                ON CONFLICT (username) DO NOTHING
+                RETURNING *
+            `, [key, name, createPinHash(pin)]);
+
+            user = result.rows[0] || await findUser(key);
+
+            if (!user) {
+                throw new Error('Could not create customer account');
+            }
+
+            // If another request created the account first,
+            // verify the supplied PIN against that account.
+            if (!result.rows[0] && !verifyPin(pin, user.pin_hash)) {
+                return res.status(401).json({
+                    status: 'error',
+                    message: 'Wrong PIN'
+                });
+            }
+
+        } else if (!verifyPin(pin, user.pin_hash)) {
+            return res.status(401).json({
+                status: 'error',
+                message: 'Wrong PIN'
+            });
+        }
+
+        res.json({
+            status: 'success',
+            user: formatUser(user)
+        });
+
+    } catch (error) {
+        console.error('AUTH ERROR:', error);
+        res.status(500).json({
             status: 'error',
-            message: 'Enter name and PIN'
+            message: 'Authentication failed'
         });
     }
-
-    if (!users[key]) {
-        users[key] = {
-            name,
-            displayName: name,
-            pin,
-            balance: 0,
-            orders: []
-        };
-    } else if (users[key].pin !== pin) {
-        return res.status(401).json({
-            status: 'error',
-            message: 'Wrong PIN'
-        });
-    }
-
-    saveDatabase();
-
-    res.json({
-        status: 'success',
-        user: users[key]
-    });
 });
 
 // ==================================
 // GET CUSTOMER
 // ==================================
 
-app.get('/user', (req, res) => {
-    const user = findUser(req.query.name);
+app.get('/user', async (req, res) => {
+    try {
+        const user = await findUser(req.query.name);
 
-    if (!user) {
-        return res.status(404).json({
-            status: 'error',
-            message: 'User not found'
+        if (!user) {
+            return res.status(404).json({
+                status: 'error',
+                message: 'User not found'
+            });
+        }
+
+        res.json({
+            status: 'success',
+            user: formatUser(user)
         });
-    }
 
-    res.json({
-        status: 'success',
-        user
-    });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ status: 'error' });
+    }
 });
 
 // ==================================
 // ADMIN: GET ALL USERS
 // ==================================
 
-app.get('/admin/users', requireAdmin, (req, res) => {
-    res.json({
-        status: 'success',
-        users: Object.values(users)
-    });
+app.get('/admin/users', requireAdmin, async (req, res) => {
+    try {
+        const result = await pool.query(
+            'SELECT * FROM users ORDER BY created_at DESC'
+        );
+
+        res.json({
+            status: 'success',
+            users: result.rows.map(formatUser)
+        });
+
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ status: 'error' });
+    }
 });
 
 // ==================================
 // CUSTOMER: SUBMIT DEPOSIT
 // ==================================
 
-app.post('/deposit', (req, res) => {
-    const customer = String(req.body.customer || '').trim();
-    const txn = String(req.body.txn || '').trim();
-    const amount = Number(req.body.amount);
+app.post('/deposit', async (req, res) => {
+    const client = await pool.connect();
 
-    const user = findUser(customer);
+    try {
+        const customer = String(req.body.customer || '').trim().toLowerCase();
+        const txn = String(req.body.txn || '').trim();
+        const amount = Number(req.body.amount);
 
-    if (!user) {
-        return res.status(404).json({
-            status: 'error',
-            message: 'Customer not found'
+        if (!customer || !txn || !validAmount(amount)) {
+            return res.status(400).json({
+                status: 'error',
+                message: 'Enter a valid customer, amount and transaction reference'
+            });
+        }
+
+        await client.query('BEGIN');
+
+        const result = await client.query(
+            'SELECT * FROM users WHERE username = $1 FOR UPDATE',
+            [customer]
+        );
+
+        const user = result.rows[0];
+
+        if (!user) {
+            await client.query('ROLLBACK');
+
+            return res.status(404).json({
+                status: 'error',
+                message: 'Customer not found'
+            });
+        }
+
+        const id = 'DEP-' + crypto.randomUUID();
+
+        const depositResult = await client.query(`
+            INSERT INTO deposits
+            (id, customer, customer_name, amount, txn)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING *
+        `, [id, customer, user.display_name, amount, txn]);
+
+        const deposit = depositResult.rows[0];
+
+        const orders = user.orders || [];
+
+        orders.push({
+            id,
+            item: 'Wallet Deposit GH₵ ' + amount.toFixed(2),
+            to: user.display_name,
+            amount,
+            status: 'Pending',
+            txn,
+            time: new Date().toLocaleTimeString(),
+            date: new Date().toLocaleString()
         });
-    }
 
-    if (!txn || !validAmount(amount)) {
-        return res.status(400).json({
-            status: 'error',
-            message: 'Enter a valid amount and transaction reference'
+        await client.query(
+            'UPDATE users SET orders = $1 WHERE username = $2',
+            [JSON.stringify(orders), customer]
+        );
+
+        await client.query('COMMIT');
+
+        res.json({
+            status: 'success',
+            message: 'Deposit submitted for verification',
+            deposit,
+            user: {
+                ...formatUser(user),
+                orders
+            }
         });
-    }
 
-    // Prevent duplicate transaction references
-    const duplicate = Object.values(deposits).find(
-        d => d.txn.toLowerCase() === txn.toLowerCase()
-    );
+    } catch (error) {
+        await client.query('ROLLBACK');
 
-    if (duplicate) {
-        return res.status(409).json({
+        if (error.code === '23505') {
+            return res.status(409).json({
+                status: 'error',
+                message: 'This transaction reference has already been submitted'
+            });
+        }
+
+        console.error('DEPOSIT ERROR:', error);
+
+        res.status(500).json({
             status: 'error',
-            message: 'This transaction reference has already been submitted'
+            message: 'Deposit submission failed'
         });
+
+    } finally {
+        client.release();
     }
-
-    const id = 'DEP-' + crypto.randomUUID();
-
-    const deposit = {
-        id,
-        customer: customer.toLowerCase(),
-        customerName: user.displayName,
-        amount,
-        txn,
-        status: 'pending',
-        date: new Date().toISOString()
-    };
-
-    deposits[id] = deposit;
-
-    user.orders.push({
-        id,
-        item: 'Wallet Deposit GH₵ ' + amount.toFixed(2),
-        to: user.displayName,
-        amount,
-        status: 'Pending',
-        txn,
-        time: new Date().toLocaleTimeString(),
-        date: new Date().toLocaleString()
-    });
-
-    saveDatabase();
-
-    res.json({
-        status: 'success',
-        message: 'Deposit submitted for verification',
-        deposit,
-        user
-    });
 });
 
 // ==================================
-// ADMIN: VIEW PENDING DEPOSITS
+// ADMIN: VIEW DEPOSITS
 // ==================================
 
-app.get('/admin/deposits', requireAdmin, (req, res) => {
-    res.json({
-        status: 'success',
-        deposits: Object.values(deposits)
-    });
+app.get('/admin/deposits', requireAdmin, async (req, res) => {
+    try {
+        const result = await pool.query(
+            'SELECT * FROM deposits ORDER BY date DESC'
+        );
+
+        res.json({
+            status: 'success',
+            deposits: result.rows
+        });
+
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ status: 'error' });
+    }
 });
 
 // ==================================
 // ADMIN: APPROVE DEPOSIT
 // ==================================
 
-app.post('/admin/deposits/:id/approve', requireAdmin, (req, res) => {
-    const deposit = deposits[req.params.id];
+app.post('/admin/deposits/:id/approve', requireAdmin, async (req, res) => {
+    const client = await pool.connect();
 
-    if (!deposit) {
-        return res.status(404).json({
-            status: 'error',
-            message: 'Deposit not found'
+    try {
+        await client.query('BEGIN');
+
+        const result = await client.query(
+            'SELECT * FROM deposits WHERE id = $1 FOR UPDATE',
+            [req.params.id]
+        );
+
+        const deposit = result.rows[0];
+
+        if (!deposit) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({
+                status: 'error',
+                message: 'Deposit not found'
+            });
+        }
+
+        if (deposit.status !== 'pending') {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                status: 'error',
+                message: 'This deposit has already been processed'
+            });
+        }
+
+        const userResult = await client.query(
+            'SELECT * FROM users WHERE username = $1 FOR UPDATE',
+            [deposit.customer]
+        );
+
+        const user = userResult.rows[0];
+
+        if (!user) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({
+                status: 'error',
+                message: 'Customer account not found'
+            });
+        }
+
+        const newBalance =
+            Number(user.balance) + Number(deposit.amount);
+
+        const orders = (user.orders || []).map(order => {
+            if (order.id === deposit.id) {
+                return { ...order, status: 'Delivered' };
+            }
+            return order;
         });
-    }
 
-    if (deposit.status !== 'pending') {
-        return res.status(409).json({
-            status: 'error',
-            message: 'This deposit has already been processed'
+        await client.query(`
+            UPDATE users
+            SET balance = $1, orders = $2
+            WHERE username = $3
+        `, [newBalance, JSON.stringify(orders), deposit.customer]);
+
+        await client.query(`
+            UPDATE deposits
+            SET status = 'approved', approved_at = NOW()
+            WHERE id = $1
+        `, [deposit.id]);
+
+        await client.query('COMMIT');
+
+        res.json({
+            status: 'success',
+            message: 'Deposit approved and wallet credited',
+            deposit: {
+                ...deposit,
+                status: 'approved'
+            },
+            user: {
+                ...formatUser(user),
+                balance: newBalance,
+                orders
+            }
         });
-    }
 
-    const user = users[deposit.customer];
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('APPROVAL ERROR:', error);
 
-    if (!user) {
-        return res.status(404).json({
+        res.status(500).json({
             status: 'error',
-            message: 'Customer account not found'
+            message: 'Deposit approval failed'
         });
+
+    } finally {
+        client.release();
     }
-
-    // Credit the exact amount stored on the server.
-    user.balance = Number(user.balance || 0) + deposit.amount;
-
-    deposit.status = 'approved';
-    deposit.approvedAt = new Date().toISOString();
-
-    const order = user.orders.find(
-        o => o.id === deposit.id || o.txn === deposit.txn
-    );
-
-    if (order) {
-        order.status = 'Delivered';
-    }
-
-    saveDatabase();
-
-    res.json({
-        status: 'success',
-        message: 'Deposit approved and wallet credited',
-        deposit,
-        user
-    });
 });
 
 // ==================================
 // ADMIN: REJECT DEPOSIT
 // ==================================
 
-app.post('/admin/deposits/:id/reject', requireAdmin, (req, res) => {
-    const deposit = deposits[req.params.id];
+app.post('/admin/deposits/:id/reject', requireAdmin, async (req, res) => {
+    const client = await pool.connect();
 
-    if (!deposit) {
-        return res.status(404).json({
-            status: 'error',
-            message: 'Deposit not found'
-        });
-    }
+    try {
+        await client.query('BEGIN');
 
-    if (deposit.status !== 'pending') {
-        return res.status(409).json({
-            status: 'error',
-            message: 'This deposit has already been processed'
-        });
-    }
-
-    const user = users[deposit.customer];
-
-    deposit.status = 'rejected';
-    deposit.rejectedAt = new Date().toISOString();
-
-    if (user) {
-        const order = user.orders.find(
-            o => o.id === deposit.id || o.txn === deposit.txn
+        const result = await client.query(
+            'SELECT * FROM deposits WHERE id = $1 FOR UPDATE',
+            [req.params.id]
         );
 
-        if (order) {
-            order.status = 'Failed';
+        const deposit = result.rows[0];
+
+        if (!deposit) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({
+                status: 'error',
+                message: 'Deposit not found'
+            });
         }
+
+        if (deposit.status !== 'pending') {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                status: 'error',
+                message: 'This deposit has already been processed'
+            });
+        }
+
+        const userResult = await client.query(
+            'SELECT * FROM users WHERE username = $1 FOR UPDATE',
+            [deposit.customer]
+        );
+
+        const user = userResult.rows[0];
+
+        if (user) {
+            const orders = (user.orders || []).map(order => {
+                if (order.id === deposit.id) {
+                    return { ...order, status: 'Failed' };
+                }
+                return order;
+            });
+
+            await client.query(
+                'UPDATE users SET orders = $1 WHERE username = $2',
+                [JSON.stringify(orders), deposit.customer]
+            );
+        }
+
+        await client.query(`
+            UPDATE deposits
+            SET status = 'rejected', rejected_at = NOW()
+            WHERE id = $1
+        `, [deposit.id]);
+
+        await client.query('COMMIT');
+
+        res.json({
+            status: 'success',
+            message: 'Deposit rejected'
+        });
+
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('REJECTION ERROR:', error);
+
+        res.status(500).json({
+            status: 'error',
+            message: 'Deposit rejection failed'
+        });
+
+    } finally {
+        client.release();
     }
-
-    saveDatabase();
-
-    res.json({
-        status: 'success',
-        message: 'Deposit rejected',
-        deposit
-    });
 });
 
 // ==================================
@@ -389,7 +595,9 @@ const PRICES = {
 // BUY DATA
 // ==================================
 
-app.post('/buy-data', (req, res) => {
+app.post('/buy-data', async (req, res) => {
+    const client = await pool.connect();
+
     try {
         const { network, capacity, phone, customer } = req.body;
 
@@ -397,15 +605,6 @@ app.post('/buy-data', (req, res) => {
             return res.status(400).json({
                 status: 'error',
                 message: 'Customer and phone number are required'
-            });
-        }
-
-        const user = findUser(customer);
-
-        if (!user) {
-            return res.status(404).json({
-                status: 'error',
-                message: 'Please log in before purchasing'
             });
         }
 
@@ -420,14 +619,32 @@ app.post('/buy-data', (req, res) => {
             });
         }
 
+        await client.query('BEGIN');
+
+        const result = await client.query(
+            'SELECT * FROM users WHERE username = $1 FOR UPDATE',
+            [String(customer).trim().toLowerCase()]
+        );
+
+        const user = result.rows[0];
+
+        if (!user) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({
+                status: 'error',
+                message: 'Please log in before purchasing'
+            });
+        }
+
         if (Number(user.balance) < price) {
+            await client.query('ROLLBACK');
             return res.status(400).json({
                 status: 'error',
                 message: 'Insufficient wallet balance'
             });
         }
 
-        user.balance = Number(user.balance) - price;
+        const newBalance = Number(user.balance) - price;
 
         const order = {
             id: 'MF' + crypto.randomUUID(),
@@ -435,30 +652,48 @@ app.post('/buy-data', (req, res) => {
             to: phone,
             amount: price,
             status: 'Pending',
-            customer: user.displayName,
+            customer: user.display_name,
             time: new Date().toLocaleTimeString(),
             date: new Date().toLocaleString(),
             via: 'WEB'
         };
 
-        user.orders.push(order);
+        const orders = [...(user.orders || []), order];
 
-        saveDatabase();
+        await client.query(`
+            UPDATE users
+            SET balance = $1, orders = $2
+            WHERE username = $3
+        `, [
+            newBalance,
+            JSON.stringify(orders),
+            String(customer).trim().toLowerCase()
+        ]);
+
+        await client.query('COMMIT');
 
         res.json({
             status: 'success',
             order_id: order.id,
-            user,
+            user: {
+                ...formatUser(user),
+                balance: newBalance,
+                orders
+            },
             message: 'Purchase received successfully'
         });
 
     } catch (error) {
+        await client.query('ROLLBACK');
         console.error('BUY ERROR:', error);
 
         res.status(500).json({
             status: 'error',
             message: 'Purchase could not be completed'
         });
+
+    } finally {
+        client.release();
     }
 });
 
@@ -466,8 +701,25 @@ app.post('/buy-data', (req, res) => {
 // BALANCE
 // ==================================
 
-app.get('/balance', (req, res) => {
-    res.json({ balance: 10.96 });
+app.get('/balance', async (req, res) => {
+    try {
+        const user = await findUser(req.query.name);
+
+        if (!user) {
+            return res.status(404).json({
+                status: 'error',
+                message: 'User not found'
+            });
+        }
+
+        res.json({
+            balance: Number(user.balance)
+        });
+
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ status: 'error' });
+    }
 });
 
 // ==================================
@@ -477,7 +729,7 @@ app.get('/balance', (req, res) => {
 app.get('/', (req, res) => {
     res.json({
         status: 'ok',
-        message: 'Mr Falcon API Running'
+        message: 'Mr Falcon API Running with PostgreSQL'
     });
 });
 
@@ -487,6 +739,13 @@ app.get('/', (req, res) => {
 
 const PORT = process.env.PORT || 10000;
 
-app.listen(PORT, () => {
-    console.log('Mr Falcon API running on port ' + PORT);
-});
+initializeDatabase()
+    .then(() => {
+        app.listen(PORT, () => {
+            console.log('Mr Falcon PostgreSQL API running on port ' + PORT);
+        });
+    })
+    .catch(error => {
+        console.error('DATABASE STARTUP ERROR:', error);
+        process.exit(1);
+    });

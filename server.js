@@ -93,6 +93,7 @@ function validAmount(amount) {
 
 function formatUser(row) {
     return {
+        username: row.username,
         name: row.name,
         displayName: row.display_name,
         balance: Number(row.balance),
@@ -184,8 +185,6 @@ app.post('/auth', async (req, res) => {
                 throw new Error('Could not create customer account');
             }
 
-            // If another request created the account first,
-            // verify the supplied PIN against that account.
             if (!result.rows[0] && !verifyPin(pin, user.pin_hash)) {
                 return res.status(401).json({
                     status: 'error',
@@ -229,17 +228,29 @@ app.get('/user', async (req, res) => {
             });
         }
 
+        const depositsResult = await pool.query(
+            `SELECT id, customer, customer_name, amount, txn, status,
+                    date, approved_at, rejected_at
+             FROM deposits
+             WHERE customer = $1
+             ORDER BY date DESC`,
+            [user.username]
+        );
+
         res.json({
             status: 'success',
-            user: formatUser(user)
+            user: formatUser(user),
+            deposits: depositsResult.rows
         });
 
     } catch (error) {
-        console.error(error);
-        res.status(500).json({ status: 'error' });
+        console.error('GET USER ERROR:', error);
+        res.status(500).json({
+            status: 'error',
+            message: 'Could not load customer account'
+        });
     }
 });
-
 // ==================================
 // ADMIN: GET ALL USERS
 // ==================================
@@ -267,6 +278,7 @@ app.get('/admin/users', requireAdmin, async (req, res) => {
 
 app.post('/deposit', async (req, res) => {
     const client = await pool.connect();
+    let transactionStarted = false;
 
     try {
         const customer = String(req.body.customer || '').trim().toLowerCase();
@@ -281,6 +293,7 @@ app.post('/deposit', async (req, res) => {
         }
 
         await client.query('BEGIN');
+        transactionStarted = true;
 
         const result = await client.query(
             'SELECT * FROM users WHERE username = $1 FOR UPDATE',
@@ -291,6 +304,7 @@ app.post('/deposit', async (req, res) => {
 
         if (!user) {
             await client.query('ROLLBACK');
+            transactionStarted = false;
 
             return res.status(404).json({
                 status: 'error',
@@ -328,6 +342,7 @@ app.post('/deposit', async (req, res) => {
         );
 
         await client.query('COMMIT');
+        transactionStarted = false;
 
         res.json({
             status: 'success',
@@ -340,7 +355,12 @@ app.post('/deposit', async (req, res) => {
         });
 
     } catch (error) {
-        await client.query('ROLLBACK');
+
+        if (transactionStarted) {
+            await client.query('ROLLBACK').catch(rollbackError =>
+                console.error('DEPOSIT ROLLBACK ERROR:', rollbackError)
+            );
+        }
 
         if (error.code === '23505') {
             return res.status(409).json({
@@ -349,221 +369,8 @@ app.post('/deposit', async (req, res) => {
             });
         }
 
-        console.error('DEPOSIT ERROR:', error);
-
-        res.status(500).json({
-            status: 'error',
-            message: 'Deposit submission failed'
-        });
-
-    } finally {
-        client.release();
-    }
-});
-
-// ==================================
-// ADMIN: VIEW DEPOSITS
-// ==================================
-
-app.get('/admin/deposits', requireAdmin, async (req, res) => {
-    try {
-        const result = await pool.query(
-            'SELECT * FROM deposits ORDER BY date DESC'
-        );
-
-        res.json({
-            status: 'success',
-            deposits: result.rows
-        });
-
-    } catch (error) {
-        console.error(error);
-        res.status(500).json({ status: 'error' });
-    }
-});
-
-// ==================================
-// ADMIN: APPROVE DEPOSIT
-// ==================================
-
-app.post('/admin/deposits/:id/approve', requireAdmin, async (req, res) => {
-    const client = await pool.connect();
-
-    try {
-        await client.query('BEGIN');
-
-        const result = await client.query(
-            'SELECT * FROM deposits WHERE id = $1 FOR UPDATE',
-            [req.params.id]
-        );
-
-        const deposit = result.rows[0];
-
-        if (!deposit) {
-            await client.query('ROLLBACK');
-            return res.status(404).json({
-                status: 'error',
-                message: 'Deposit not found'
-            });
-        }
-
-        if (deposit.status !== 'pending') {
-            await client.query('ROLLBACK');
-            return res.status(409).json({
-                status: 'error',
-                message: 'This deposit has already been processed'
-            });
-        }
-
-        const userResult = await client.query(
-            'SELECT * FROM users WHERE username = $1 FOR UPDATE',
-            [deposit.customer]
-        );
-
-        const user = userResult.rows[0];
-
-        if (!user) {
-            await client.query('ROLLBACK');
-            return res.status(404).json({
-                status: 'error',
-                message: 'Customer account not found'
-            });
-        }
-
-        const newBalance =
-            Number(user.balance) + Number(deposit.amount);
-
-        const orders = (user.orders || []).map(order => {
-            if (order.id === deposit.id) {
-                return { ...order, status: 'Delivered' };
-            }
-            return order;
-        });
-
-        await client.query(`
-            UPDATE users
-            SET balance = $1, orders = $2
-            WHERE username = $3
-        `, [newBalance, JSON.stringify(orders), deposit.customer]);
-
-        await client.query(`
-            UPDATE deposits
-            SET status = 'approved', approved_at = NOW()
-            WHERE id = $1
-        `, [deposit.id]);
-
-        await client.query('COMMIT');
-
-        res.json({
-            status: 'success',
-            message: 'Deposit approved and wallet credited',
-            deposit: {
-                ...deposit,
-                status: 'approved'
-            },
-            user: {
-                ...formatUser(user),
-                balance: newBalance,
-                orders
-            }
-        });
-
-    } catch (error) {
-        await client.query('ROLLBACK');
-        console.error('APPROVAL ERROR:', error);
-
-        res.status(500).json({
-            status: 'error',
-            message: 'Deposit approval failed'
-        });
-
-    } finally {
-        client.release();
-    }
-});
-
-// ==================================
-// ADMIN: REJECT DEPOSIT
-// ==================================
-
-app.post('/admin/deposits/:id/reject', requireAdmin, async (req, res) => {
-    const client = await pool.connect();
-
-    try {
-        await client.query('BEGIN');
-
-        const result = await client.query(
-            'SELECT * FROM deposits WHERE id = $1 FOR UPDATE',
-            [req.params.id]
-        );
-
-        const deposit = result.rows[0];
-
-        if (!deposit) {
-            await client.query('ROLLBACK');
-            return res.status(404).json({
-                status: 'error',
-                message: 'Deposit not found'
-            });
-        }
-
-        if (deposit.status !== 'pending') {
-            await client.query('ROLLBACK');
-            return res.status(409).json({
-                status: 'error',
-                message: 'This deposit has already been processed'
-            });
-        }
-
-        const userResult = await client.query(
-            'SELECT * FROM users WHERE username = $1 FOR UPDATE',
-            [deposit.customer]
-        );
-
-        const user = userResult.rows[0];
-
-        if (user) {
-            const orders = (user.orders || []).map(order => {
-                if (order.id === deposit.id) {
-                    return { ...order, status: 'Failed' };
-                }
-                return order;
-            });
-
-            await client.query(
-                'UPDATE users SET orders = $1 WHERE username = $2',
-                [JSON.stringify(orders), deposit.customer]
-            );
-        }
-
-        await client.query(`
-            UPDATE deposits
-            SET status = 'rejected', rejected_at = NOW()
-            WHERE id = $1
-        `, [deposit.id]);
-
-        await client.query('COMMIT');
-
-        res.json({
-            status: 'success',
-            message: 'Deposit rejected'
-        });
-
-    } catch (error) {
-        await client.query('ROLLBACK');
-        console.error('REJECTION ERROR:', error);
-
-        res.status(500).json({
-            status: 'error',
-            message: 'Deposit rejection failed'
-        });
-
-    } finally {
-        client.release();
-    }
-});
-
-// ==================================
+        console.error
+   // ==================================
 // DATA BUNDLE PRICES
 // ==================================
 
@@ -590,6 +397,7 @@ const PRICES = {
         '20': 58, '30': 85, '50': 135, '100': 260
     }
 };
+
 
 // ==================================
 // BUY DATA
@@ -630,6 +438,7 @@ app.post('/buy-data', async (req, res) => {
 
         if (!user) {
             await client.query('ROLLBACK');
+
             return res.status(404).json({
                 status: 'error',
                 message: 'Please log in before purchasing'
@@ -638,6 +447,7 @@ app.post('/buy-data', async (req, res) => {
 
         if (Number(user.balance) < price) {
             await client.query('ROLLBACK');
+
             return res.status(400).json({
                 status: 'error',
                 message: 'Insufficient wallet balance'
@@ -697,6 +507,7 @@ app.post('/buy-data', async (req, res) => {
     }
 });
 
+
 // ==================================
 // BALANCE
 // ==================================
@@ -718,9 +529,13 @@ app.get('/balance', async (req, res) => {
 
     } catch (error) {
         console.error(error);
-        res.status(500).json({ status: 'error' });
+
+        res.status(500).json({
+            status: 'error'
+        });
     }
 });
+
 
 // ==================================
 // API STATUS
@@ -733,6 +548,7 @@ app.get('/', (req, res) => {
     });
 });
 
+
 // ==================================
 // START SERVER
 // ==================================
@@ -742,10 +558,12 @@ const PORT = process.env.PORT || 10000;
 initializeDatabase()
     .then(() => {
         app.listen(PORT, () => {
-            console.log('Mr Falcon PostgreSQL API running on port ' + PORT);
+            console.log(
+                'Mr Falcon PostgreSQL API running on port ' + PORT
+            );
         });
     })
     .catch(error => {
         console.error('DATABASE STARTUP ERROR:', error);
         process.exit(1);
-    });
+    });      

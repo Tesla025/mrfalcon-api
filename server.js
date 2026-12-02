@@ -72,8 +72,12 @@ app.post('/buy-data', async (req,res)=>{
     // 1. Must have customer
     if(!customer) return res.json({status:'error', message:'Login first - no customer sent'});
     let u = users[String(customer).toLowerCase()];
-    if(!u) return res.json({status:'error', message:'User not found. Login again as '+customer});
-
+    if(!u){
+  // Auto-create user on first buy, so Render wipe doesn't block you
+  users[String(customer).toLowerCase()] = {name: customer, displayName: customer, pin: '1234', balance: 0, orders: []};
+  u = users[String(customer).toLowerCase()];
+  saveUsers();
+}
     // 2. Get price - USE FRONTEND PRICE FIRST to avoid mismatch
     let price = Number(clientPrice);
     if(!price || isNaN(price) || price <= 0){

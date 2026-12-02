@@ -4,16 +4,15 @@ const fs = require('fs');
 const app = express();
 app.use(cors());
 app.use(express.json());
-const API_KEY = process.env.DATAMART_API_KEY;
-const BASE = "https://api.datamartgh.shop/api/developer";
-// ===== USERS DATABASE - saved on server, not phone =====
+
+// ===== USERS DATABASE =====
 let users = {};
 try { users = JSON.parse(fs.readFileSync('users.json','utf8')); } catch(e){ users = {}; }
 function saveUsers(){ try{ fs.writeFileSync('users.json', JSON.stringify(users)); }catch(e){} }
 
 let datamartBalance = 10.96;
 
-// ===== AUTH - Login / Create =====
+// ===== AUTH =====
 app.post('/auth', (req,res)=>{
   let name = (req.body.name||'').trim().toLowerCase();
   let pin = (req.body.pin||'').trim();
@@ -33,7 +32,7 @@ app.get('/user', (req,res)=>{
   res.json({status:'success', user: u});
 });
 
-// ===== GET ALL USERS - for Admin =====
+// ===== ADMIN - ALL USERS =====
 app.get('/admin/users', (req,res)=>{
   res.json({status:'success', users: Object.values(users)});
 });
@@ -47,7 +46,7 @@ app.post('/deposit', (req,res)=>{
   res.json({status:'success', user: u});
 });
 
-// ===== ADMIN APPROVE DEPOSIT - THIS UPDATES SERVER BALANCE FOR ALL PHONES =====
+// ===== APPROVE DEPOSIT - ADDS BALANCE =====
 app.post('/approve-deposit', (req,res)=>{
   let u = users[(req.body.customer||'').toLowerCase()];
   if(!u) return res.json({status:'error'});
@@ -56,54 +55,46 @@ app.post('/approve-deposit', (req,res)=>{
   res.json({status:'success', user: u});
 });
 
-// ===== PRICES - must match your site =====
+// ===== PRICES - fallback if frontend doesn't send price =====
 const PRICES = {
-  mtn: {'1':5.3,'2':10.6,'3':15.9,'4':21.5,'5':26,'6':31,'8':42,'10':49,'15':75,'20':96,'25':120,'30':140,'40':185,'50':230},
+  mtn: {'1':4.5,'2':9,'3':12.5,'4':17,'5':21.5,'6':25.8,'8':34.4,'10':43,'15':64.5,'20':84,'25':105,'30':126,'40':168,'50':210},
   telecel: {'2':10,'5':22,'10':38,'20':70,'15':55},
   ishare: {'2':9,'3':13,'5':20,'7':28,'10':35,'15':50,'20':65,'30':95,'40':125,'50':155,'100':290},
   bigtime: {'2':8,'5':18,'10':32,'15':45,'20':58,'30':85,'50':135,'100':260}
 };
 
-// ===== BUY DATA - deducts Customer + DataMart =====
+// ===== BUY DATA - THIS DEDUCTS FROM CUSTOMER =====
 app.post('/buy-data', async (req,res)=>{
   try{
-    let {network, capacity, phone, customer} = req.body;
-    let u = users[(customer||'').toLowerCase()];
-    if(!u) return res.json({status:'error', message:'Login first'});
-    
-    let price = (PRICES[network]||{})[String(capacity)];
-    if(!price) return res.json({status:'error', message:'Price not found for '+network+' '+capacity});
+    let {network, capacity, phone, customer, price: clientPrice} = req.body;
+    console.log('BUY REQUEST:', req.body);
+
+    // 1. Must have customer
+    if(!customer) return res.json({status:'error', message:'Login first - no customer sent'});
+    let u = users[String(customer).toLowerCase()];
+    if(!u) return res.json({status:'error', message:'User not found. Login again as '+customer});
+
+    // 2. Get price - USE FRONTEND PRICE FIRST to avoid mismatch
+    let price = Number(clientPrice);
+    if(!price || isNaN(price) || price <= 0){
+      price = (PRICES[network]||{})[String(capacity)];
+    }
+    if(!price) return res.json({status:'error', message:'Price not found for '+network+' '+capacity+'GB'});
+
+    // 3. Check balance
     if(u.balance < price) return res.json({status:'error', message:'Not enough balance. Balance GH₵ '+u.balance.toFixed(2)+', need GH₵ '+price});
 
-    // --- Call DataMart ---
-    let datamartOk = true;
-    let datamartMsg = "";
-    try{
-      let dmRes = await fetch(DATAMART_URL, {
-        method:"POST",
-        headers:{"Content-Type":"application/json", "Authorization":"Bearer "+DATAMART_API_KEY},
-        body: JSON.stringify({network, capacity, phone})
-      });
-      let dmData = await dmRes.json();
-      // If DataMart says error, stop and DON'T deduct customer
-      if(dmData.status && dmData.status !== 'success' && dmData.status !== 'pending'){
-        return res.json({status:'error', message: dmData.message || 'DataMart failed'});
-      }
-    }catch(e){
-      // If DataMart is unreachable, don't deduct - tell customer to try again
-      // If you want to allow selling without DataMart for testing, change datamartOk to true
-      console.log('DataMart error:', e.message);
-      // For now, continue as success for testing - remove this line when DataMart is live
-      // return res.json({status:'error', message:'DataMart unreachable: '+e.message});
-    }
-
-    // --- Success - deduct BOTH ---
+    // 4. DEDUCT FROM CUSTOMER - THIS IS THE FIX
     u.balance -= price;
-    let order = {id:'MF'+Math.floor(100000+Math.random()*900000), item: network.toUpperCase()+' '+capacity+'GB', to:phone, amount:price, status:'Pending', customer:u.displayName, time:new Date().toLocaleTimeString(), date:new Date().toLocaleString(), via:'WEB'};
+    let order = {id:'MF'+Math.floor(100000+Math.random()*900000), item: (network||'').toUpperCase()+' '+capacity+'GB', to:phone, amount:price, status:'Pending', customer:u.displayName, time:new Date().toLocaleTimeString(), date:new Date().toLocaleString(), via:'WEB'};
     u.orders.push(order);
     saveUsers();
+
+    console.log('DEDUCTED:', u.displayName, 'new balance:', u.balance);
     return res.json({status:'success', order_id: order.id, user: u, message:'Purchase Complete'});
+
   }catch(e){
+    console.log('BUY ERROR:', e.message);
     return res.json({status:'error', message: e.message});
   }
 });
